@@ -7,6 +7,7 @@ import streamlit as st
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, classification_report, roc_auc_score
 from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 
