@@ -1,88 +1,100 @@
-"""Interactive credit-card fraud classifier built from the original notebook."""
+"""Streamlit interface for the credit-card fraud classifier."""
+
+from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 
+import joblib
 import pandas as pd
 import streamlit as st
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score, classification_report, roc_auc_score
-from sklearn.model_selection import train_test_split
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+
+from ml_pipeline import predict_transaction, train_and_evaluate
+
+MODEL_PATH = Path("models/fraud_model.joblib")
+st.set_page_config(page_title="FraudWatch | Fraud Classifier", page_icon="🛡️", layout="wide")
 
 
-st.set_page_config(page_title="Fraud Classifier", page_icon="FC", layout="wide")
+@st.cache_resource(show_spinner="Training a leakage-safe pipeline…")
+def train_uploaded_file(file_bytes: bytes) -> dict:
+    return train_and_evaluate(pd.read_csv(BytesIO(file_bytes))).artifact()
 
 
-@st.cache_resource(show_spinner="Training classifier...")
-def train_model(file_bytes: bytes):
-    data = pd.read_csv(BytesIO(file_bytes))
-    if "Class" not in data.columns:
-        raise ValueError("The CSV must include a binary 'Class' target column.")
-    if data["Class"].nunique() != 2:
-        raise ValueError("The 'Class' column must contain exactly two classes.")
-
-    features = data.drop(columns="Class")
-    if features.empty or features.isna().any().any():
-        raise ValueError("Feature columns must be present and contain no missing values.")
-    if not all(pd.api.types.is_numeric_dtype(features[column]) for column in features.columns):
-        raise ValueError("All feature columns must be numeric.")
-
-    x_train, x_test, y_train, y_test = train_test_split(
-        features, data["Class"], test_size=0.2, random_state=42, stratify=data["Class"]
-    )
-    pipeline = Pipeline(
-        steps=[
-            ("scale", StandardScaler()),
-            ("model", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
-        ]
-    )
-    pipeline.fit(x_train, y_train)
-    probability = pipeline.predict_proba(x_test)[:, 1]
-    prediction = pipeline.predict(x_test)
-    metrics = {
-        "ROC-AUC": roc_auc_score(y_test, probability),
-        "Average precision": average_precision_score(y_test, probability),
-        "Fraud rows": int(data["Class"].sum()),
-        "Rows": len(data),
-    }
-    report = pd.DataFrame(classification_report(y_test, prediction, output_dict=True)).transpose()
-    return pipeline, features.columns.tolist(), metrics, report
+@st.cache_resource(show_spinner="Loading saved model…")
+def load_saved_model(path: str) -> dict:
+    return joblib.load(path)
 
 
-st.title("Credit Card Fraud Classifier")
-st.caption("Train a reproducible logistic-regression model and score a transaction from a compatible dataset.")
+def format_metric(value: float | int) -> str:
+    return f"{value:.3f}" if isinstance(value, float) else f"{value:,}"
 
-uploaded = st.file_uploader("Training CSV", type="csv", help="Include numeric feature columns and a binary Class column.")
-if uploaded is None:
-    st.info("Upload the credit-card dataset to begin.")
-    st.stop()
 
+def serialise_model(artifact: dict) -> bytes:
+    buffer = BytesIO()
+    joblib.dump(artifact, buffer)
+    return buffer.getvalue()
+
+
+st.title("🛡️ FraudWatch")
+st.caption("Credit-card fraud classification for decision support. Predictions are not guaranteed to be correct.")
+
+with st.sidebar:
+    st.header("Model source")
+    uploaded = st.file_uploader("Training dataset (CSV)", type="csv", help="Numeric feature columns plus Class: 0 legitimate, 1 fraud.")
+    st.caption("Upload data for an in-session model, or run train.py to create a reusable saved pipeline.")
+
+artifact, source = None, None
 try:
-    model, feature_names, metrics, report = train_model(uploaded.getvalue())
-except (ValueError, pd.errors.ParserError) as error:
-    st.error(str(error))
+    if uploaded is not None:
+        artifact, source = train_uploaded_file(uploaded.getvalue()), "Uploaded dataset"
+    elif MODEL_PATH.exists():
+        artifact, source = load_saved_model(str(MODEL_PATH)), "Saved pipeline"
+except (ValueError, pd.errors.ParserError, OSError, KeyError) as error:
+    st.error(f"Unable to prepare the model: {error}")
+
+if artifact is None:
+    st.info("Upload a compatible CSV in the sidebar, or train a reusable model with `py train.py --data path/to/data.csv`.")
     st.stop()
 
-columns = st.columns(4)
-for column, (name, value) in zip(columns, metrics.items()):
-    column.metric(name, f"{value:.3f}" if isinstance(value, float) else f"{value:,}")
+metrics = artifact["metrics"]
+st.success(f"Ready — {source}. Training and prediction use the same fitted scikit-learn pipeline.")
+for column, label, key in zip(st.columns(6), ["Accuracy", "Precision", "Recall", "F1-score", "ROC-AUC", "PR-AUC"], ["accuracy", "precision", "recall", "f1_score", "roc_auc", "pr_auc"]):
+    column.metric(label, format_metric(metrics[key]))
 
-left, right = st.columns([3, 2])
-with left:
-    st.subheader("Held-out evaluation")
-    st.dataframe(report.round(3), use_container_width=True)
-
-with right:
-    st.subheader("Score a transaction")
-    defaults = {name: 0.0 for name in feature_names}
-    with st.form("transaction"):
-        values = {}
-        for name in feature_names:
-            values[name] = st.number_input(name, value=defaults[name], format="%.6f")
-        submitted = st.form_submit_button("Calculate risk")
+prediction_tab, evaluation_tab, model_tab = st.tabs(["Predict transaction", "Evaluation", "Model details"])
+with prediction_tab:
+    st.subheader("Assess a transaction")
+    st.write("Enter feature values from the same schema used for training.")
+    with st.form("transaction_form"):
+        inputs = {}
+        input_columns = st.columns(3)
+        for index, name in enumerate(artifact["feature_names"]):
+            with input_columns[index % 3]:
+                inputs[name] = st.number_input(name, value=0.0, format="%.6f")
+        submitted = st.form_submit_button("Calculate fraud risk", type="primary")
     if submitted:
-        transaction = pd.DataFrame([values], columns=feature_names)
-        risk = float(model.predict_proba(transaction)[0, 1])
-        st.metric("Fraud probability", f"{risk:.2%}")
-        st.warning("High-risk transaction" if risk >= 0.5 else "Low-risk transaction")
+        label, fraud_probability = predict_transaction(artifact, inputs)
+        left, right = st.columns(2)
+        left.metric("Fraud probability", f"{fraud_probability:.2%}")
+        right.metric("Legitimate probability", f"{1 - fraud_probability:.2%}")
+        if label:
+            st.error("Potential Fraudulent Transaction — review before taking action.")
+        else:
+            st.success("Legitimate Transaction — continue to apply your normal controls.")
+
+with evaluation_tab:
+    st.subheader("Held-out test-set evaluation")
+    st.caption("Stratified 80/20 split. Scaling fits only the training partition; class weighting addresses imbalance.")
+    confusion = pd.DataFrame(artifact["confusion"], index=["Actual legitimate", "Actual fraud"], columns=["Predicted legitimate", "Predicted fraud"])
+    st.dataframe(confusion, width="stretch")
+    counts = artifact["class_counts"]
+    st.bar_chart(pd.DataFrame({"Rows": [counts["legitimate"], counts["fraud"]]}, index=["Legitimate", "Fraud"]))
+    st.caption(f"Dataset rows: {sum(counts.values()):,} · Training: {metrics['training_rows']:,} · Test: {metrics['test_rows']:,}")
+
+with model_tab:
+    st.subheader("Pipeline")
+    st.code("StandardScaler → LogisticRegression(class_weight='balanced')", language=None)
+    st.write(f"**Features:** {len(artifact['feature_names'])} numeric columns")
+    st.caption("One saved artifact prevents preprocessing drift between training and inference.")
+    if uploaded is not None:
+        st.download_button("Download trained model", data=serialise_model(artifact), file_name="fraud_model.joblib", mime="application/octet-stream")
